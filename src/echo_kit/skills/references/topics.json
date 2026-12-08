@@ -1,7 +1,7 @@
 [
   {
     "id": "configuration",
-    "description": "Before editing shared/local/environment configuration",
+    "description": "Shared, local, environment and module configuration",
     "sections": [
       "Configuration",
       "Shared and local configuration",
@@ -11,7 +11,7 @@
   },
   {
     "id": "cases",
-    "description": "Discover experiments, plan model smoke checks, inspect results and cleanup",
+    "description": "Case discovery, adapters, model smoke checks and cleanup",
     "sections": [
       "Acceptance approaches",
       "Experiment directory and layered reading",
@@ -26,7 +26,7 @@
   },
   {
     "id": "services",
-    "description": "Before managing services or preparing their dependencies",
+    "description": "Service dependencies, startup, reuse and reservations",
     "sections": [
       "Managed service lifetime",
       "Parallel service startup",
@@ -42,7 +42,7 @@
   },
   {
     "id": "browser",
-    "description": "Before native browser interaction, runtime preparation or owned window recovery",
+    "description": "Native Chrome setup, interaction and visual observation",
     "sections": [
       "Acceptance approaches",
       "Visible browser",
@@ -59,7 +59,7 @@
   },
   {
     "id": "browser-compatibility",
-    "description": "Only after explicit Playwright/Docker selection: legacy Python helpers and viewer behavior",
+    "description": "Explicit Playwright/Docker, legacy helpers and viewer",
     "sections": [
       "Browser and records",
       "Visible browser",
@@ -73,7 +73,7 @@
   },
   {
     "id": "visual",
-    "description": "Only for prototype fidelity: HTML/URL baselines, bounded measurements, Markdown requirements and visual evidence",
+    "description": "Prototype baselines, layout measurements and requirements",
     "sections": [
       "Prototype evidence and visual comparison"
     ],
@@ -83,7 +83,7 @@
   },
   {
     "id": "auth",
-    "description": "Before authentication or test identity preparation",
+    "description": "Authentication and test identity preparation",
     "sections": [
       "Authentication subprocess",
       "Test identity preparation"
@@ -94,7 +94,7 @@
   },
   {
     "id": "documents",
-    "description": "Before changing project document structure or sharing private conclusions",
+    "description": "Shared/private entries, document map and directory rules",
     "sections": [
       "Shared and private project documents",
       "Directory documentation and rules"
@@ -103,7 +103,7 @@
   },
   {
     "id": "resources",
-    "description": "On-demand resource accounting, disk bills, retention and reclamation plans",
+    "description": "Resource accounting, disk usage, retention and reclamation",
     "sections": [
       "Resource usage",
       "Disk reclamation"
@@ -112,7 +112,7 @@
   },
   {
     "id": "updates",
-    "description": "Before adapting upgraded tools or merging exported Skills",
+    "description": "Version routing, release notes and exported Skills",
     "sections": [
       "Latest-version execution",
       "Current guides and release notes"

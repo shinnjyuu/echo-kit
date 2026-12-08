@@ -53,7 +53,10 @@ def _hash(path):
 
 
 def _linked(path):
-    info = path.lstat()
+    return _link_stat(path.lstat())
+
+
+def _link_stat(info):
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, 'st_file_attributes', 0) & 0x400)
 
 
@@ -119,48 +122,72 @@ def _extract(archive, target):
                 destination.chmod((mode & 0o755) or 0o644)
 
 
+def _runtime_files(directory):
+    def walk_error(error):
+        raise error
+
+    for current, dirs, names in os.walk(directory, onerror=walk_error, followlinks=False):
+        parent = Path(current)
+        for name in dirs:
+            info = (parent / name).lstat()
+            if _link_stat(info) or not stat.S_ISDIR(info.st_mode):
+                raise KitError('Native runtime contains an unexpected directory entry')
+        for name in names:
+            path = parent / name
+            info = path.lstat()
+            if _link_stat(info) or not stat.S_ISREG(info.st_mode):
+                raise KitError('Native runtime contains an unexpected special file')
+            if path != directory / 'receipt.json':
+                yield path, info
+
+
 def _receipt(directory, spec):
     result = {}
-    for current, dirs, names in os.walk(directory, followlinks=False):
-        for name in dirs + names:
-            if _linked(Path(current) / name):
-                raise KitError('Native runtime contains an unexpected filesystem link')
-        for name in sorted(names):
-            path = Path(current) / name
-            if path == directory / 'receipt.json':
-                continue
-            if not path.is_file():
-                raise KitError('Native runtime contains an unexpected special file')
-            result[path.relative_to(directory).as_posix()] = {'size': path.stat().st_size, 'sha256': _hash(path)}
+    for path, info in _runtime_files(directory):
+        result[path.relative_to(directory).as_posix()] = {
+            'size': info.st_size, 'mtime_ns': info.st_mtime_ns, 'sha256': _hash(path),
+        }
     return {'asset_sha256': spec['sha256'], 'files': result}
 
 
-def _valid(directory, spec):
+def _valid(directory, spec, *, verify_hashes=False):
     try:
         if not directory.is_dir() or _linked(directory):
             return False
-        receipt = read(directory / 'receipt.json', {})
-        expected = receipt.get('files', {})
-        relative = _safe_relative(spec['executable'])
-        if receipt.get('asset_sha256') != spec['sha256'] or not expected or relative.as_posix() not in expected:
+        receipt_path = directory / 'receipt.json'
+        info = receipt_path.lstat()
+        if _link_stat(info) or not stat.S_ISREG(info.st_mode):
             return False
-        # The receipt binds every installed file, not just the launcher. A damaged
-        # browser resource cannot be silently reused as an offline installation.
-        actual = _receipt(directory, spec)['files']
-        if any(actual.get(name) != details for name, details in expected.items()):
+        receipt = read(receipt_path)
+        if not isinstance(receipt, dict):
+            return False
+        expected = receipt.get('files', {})
+        executable = _safe_relative(spec['executable']).as_posix()
+        if (receipt.get('asset_sha256') != spec['sha256'] or not isinstance(expected, dict)
+                or executable not in expected):
             return False
         # Chrome for Testing writes downloaded spelling dictionaries beside the
-        # executable even when its user-data-dir is elsewhere. They are runtime
-        # data, not part of the pinned distribution. Keep this exception narrow:
-        # original files remain hash-bound and executable/library additions fail.
-        dictionary_root = (PurePosixPath(spec['executable']).parent / 'Dictionaries').as_posix()
-        for name in actual.keys() - expected.keys():
-            relative = PurePosixPath(name)
-            if (spec.get('archive') != 'zip' or relative.parent.as_posix() != dictionary_root or
-                    not re.fullmatch(r'[A-Za-z]{2,3}(?:-[A-Za-z]{2,4})?-[0-9]+-[0-9]+\.bdic', relative.name) or
-                    actual[name]['size'] > 32 * 1024 ** 2):
+        # executable even when its user-data-dir is elsewhere.
+        dictionary_root = PurePosixPath(executable).parent / 'Dictionaries'
+        for path, info in _runtime_files(directory):
+            name = path.relative_to(directory).as_posix()
+            if name not in expected:
+                relative = PurePosixPath(name)
+                if (spec.get('archive') != 'zip' or relative.parent != dictionary_root or
+                        not re.fullmatch(r'[A-Za-z]{2,3}(?:-[A-Za-z]{2,4})?-[0-9]+-[0-9]+\.bdic', relative.name) or
+                        info.st_size > 32 * 1024 ** 2):
+                    return False
+                continue
+            details = expected.pop(name)
+            if not isinstance(details, dict) or info.st_size != details['size']:
                 return False
-        return True
+            digest = details['sha256']
+            if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+                return False
+            if (verify_hashes or info.st_mtime_ns != details.get('mtime_ns')) and _hash(path) != digest:
+                return False
+        launches.checkpoint()
+        return not expected
     except launches.EmergencyInterrupted:
         raise
     except (OSError, ValueError, TypeError, KeyError, KitError):

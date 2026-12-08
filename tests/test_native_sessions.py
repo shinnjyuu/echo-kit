@@ -1,4 +1,5 @@
 """Owned-session contracts without starting Chrome or touching business services."""
+import gzip
 import json
 import os
 import secrets
@@ -64,11 +65,78 @@ def test_explicit_session_cannot_cross_its_recorded_scope(monkeypatch, ws, field
 
 def test_start_reuses_owned_live_session_without_creating_a_process(monkeypatch, ws):
     live = record(ws)
-    monkeypatch.setattr(sessions, 'private_directory', lambda path: path.mkdir(parents=True, exist_ok=True))
     monkeypatch.setattr(sessions.subprocess, 'Popen', lambda *a, **kw: pytest.fail('Healthy owned session must be reused'))
-    assert sessions.start(ws) == live
+    calls = []
+    monkeypatch.setattr(sessions, 'request', lambda *args: calls.append(args) or {'status': 'ok'})
+    assert sessions.start(ws) == {**live, 'reused': True}
+    assert not calls
+    url = 'http://localhost:5173/changed'
+    assert sessions.start(ws, url=url) == {**live, 'reused': True, 'navigated_url': url}
+    assert calls == [(ws, live['session_id'], {'op': 'navigate', 'url': url})]
+
+
+@pytest.mark.parametrize('options', [{'visual': {'spec': 'design.md'}}, {'services': ['web']},
+                                     {'auth': 'test'}, {'auth_state': {'cookies': []}}, {'trace': True}])
+def test_reuse_rejects_changes_to_session_preparation(monkeypatch, ws, options):
+    record(ws, trace_format='none')
+    monkeypatch.setattr(sessions, 'request', lambda *args: pytest.fail('Cannot navigate before rejecting changes'))
     with pytest.raises(KitError, match='already running'):
-        sessions.start(ws, url='http://localhost:5173/changed')
+        sessions.start(ws, url='http://localhost:5173/', **options)
+
+
+def test_reuse_accepts_matching_trace_and_reports_navigation_failure(monkeypatch, ws):
+    record(ws, trace_format='chrome-trace-events+gzip')
+    assert sessions.start(ws, trace=True)['reused'] is True
+    monkeypatch.setattr(sessions, 'request', lambda *args: {'status': 'blocked', 'error': 'Navigation blocked'})
+    with pytest.raises(KitError, match='Navigation blocked'):
+        sessions.start(ws, url='http://localhost:5173/')
+
+
+@pytest.mark.parametrize('config,option,expected', [({}, {}, False), ({'trace': True}, {}, True),
+                                                    ({'trace': False}, {'trace': True}, True)])
+def test_start_writes_effective_trace_setting(monkeypatch, ws, config, option, expected):
+    from echo_kit import observer_cli
+    ws.cfg['browser'] = config
+    directory = sessions.control(ws, sessions.session_key(ws))
+    monkeypatch.setattr(observer_cli, 'require_private_output', lambda *_: None)
+    monkeypatch.setattr(sessions, 'private_directory', lambda path: path.mkdir(parents=True, exist_ok=True))
+
+    @contextmanager
+    def process(*args):
+        assert read(directory / 'settings.json')['trace'] is expected
+        live = record(ws)
+        save(directory / 'ready.json', {'status': 'ready'})
+        yield None, live['identity']
+
+    monkeypatch.setattr(sessions.launches, 'process', process)
+    assert sessions.start(ws, **option)['status'] == 'ready'
+
+
+def test_start_rejects_invalid_trace_config_even_with_flag(ws):
+    ws.cfg['browser'] = {'trace': 'true'}
+    with pytest.raises(KitError, match='browser.trace must be a boolean'):
+        sessions.start(ws, trace=True)
+
+
+def test_windows_private_directory_applies_acl_once_after_success(monkeypatch, tmp_path):
+    path = tmp_path / 'controlled'
+    calls = []
+    monkeypatch.setattr(sessions, 'os', SimpleNamespace(name='nt'))
+    monkeypatch.setattr(sessions.subprocess, 'CREATE_NO_WINDOW', 0, raising=False)
+
+    def icacls(args, **options):
+        assert path.is_dir()
+        assert not (path / '.echo-acl').exists()
+        calls.append(args)
+        return SimpleNamespace(returncode=1 if len(calls) == 1 else 0)
+
+    monkeypatch.setattr(sessions.subprocess, 'run', icacls)
+    with pytest.raises(KitError, match='Could not protect'):
+        sessions.private_directory(path)
+    sessions.private_directory(path)
+    assert (path / '.echo-acl').is_file()
+    sessions.private_directory(path)
+    assert [call[:2] for call in calls] == [['icacls', str(path)]] * 2
 
 
 def test_start_does_not_replace_unconfirmed_existing_processes(monkeypatch, ws):
@@ -154,6 +222,111 @@ def target(ws, tmp_path):
     output = tmp_path / 'output'
     output.mkdir()
     return sessions.NativeTarget(ws, output, tmp_path / 'control', {}, timeout_ms=100)
+
+
+@pytest.mark.parametrize('trace', [False, True])
+def test_native_target_lifetime_only_traces_when_enabled(monkeypatch, ws, tmp_path, trace):
+    from echo_kit import native_transport
+    engine = target(ws, tmp_path)
+    engine.runtime = {'chrome': 'controlled-chrome', 'agent_browser': 'controlled-daemon'}
+    engine.trace = trace
+    calls = []
+    processes = []
+    payload = b'{"traceEvents": []}\n' * 100
+
+    @contextmanager
+    def process(*args):
+        process = SimpleNamespace(done=False)
+        process.poll = lambda: 0 if process.done else None
+        process.wait = lambda **kwargs: setattr(process, 'done', True)
+        processes.append(process)
+        (engine.directory / 'profile' / 'DevToolsActivePort').write_text('12345\n/devtools/browser/test\n')
+        yield process, {'pid': len(processes)}
+
+    def daemon(action, **params):
+        calls.append(action)
+        if action == 'trace_stop':
+            Path(params['path']).write_bytes(payload)
+        return {'success': True}
+
+    monkeypatch.setattr(sessions.launches, 'process', process)
+    monkeypatch.setattr(sessions, 'matches', lambda _: True)
+    monkeypatch.setattr(sessions, 'kill_tree', lambda *_: ([], False))
+    monkeypatch.setattr(sessions, 'private_directory', lambda _: None)
+    monkeypatch.setattr(native_transport, 'AgentConnection', lambda *args: SimpleNamespace(request=daemon))
+
+    with engine.running('about:blank'):
+        assert ('trace_start' in calls) is trace
+    assert all(process.done for process in processes)
+    assert ('trace_stop' in calls) is trace
+    assert not list(engine.output.glob('trace-*.json'))
+    artifacts = list(engine.output.glob('trace-*.json.gz'))
+    if trace:
+        artifact, = artifacts
+        assert gzip.decompress(artifact.read_bytes()) == payload
+    else:
+        assert not artifacts
+
+
+@pytest.mark.parametrize('entry', ['exec', 'visual'])
+def test_screenshot_optimization_is_lossless(monkeypatch, ws, tmp_path, entry):
+    import hashlib
+    from PIL import Image
+
+    engine = target(ws, tmp_path)
+    image = Image.new('RGBA', (64, 64), (1, 2, 3, 67))
+    original_sizes = []
+
+    def daemon(action, **params):
+        assert action == 'screenshot'
+        path = Path(params['path'])
+        image.save(path, compress_level=0)
+        original_sizes.append(path.stat().st_size)
+        return {'success': True, 'data': {}}
+
+    monkeypatch.setattr(engine, 'call', daemon)
+    if entry == 'exec':
+        path = Path(engine.exec_screenshot(['screenshot', '--selector', '#panel'], 'exec')['images'][0])
+    else:
+        path = engine.output / 'visual.png'
+        assert engine.screenshot(path)['sha256'] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert path.stat().st_size < original_sizes[0]
+    with Image.open(path) as result:
+        assert result.mode == image.mode and result.size == image.size and result.tobytes() == image.tobytes()
+    assert list(engine.output.iterdir()) == [path]
+
+
+def test_png_optimization_retains_original_on_equal_size_or_save_failure(monkeypatch, tmp_path):
+    from PIL import Image
+
+    path = tmp_path / 'shot.png'
+    Image.new('RGB', (32, 32)).save(path, optimize=True)
+    original = path.read_bytes()
+
+    def replace(*args):
+        pytest.fail('Original must be kept')
+
+    monkeypatch.setattr(sessions.os, 'replace', replace)
+    sessions.optimize_png(path)
+
+    def fail(*args, **kwargs):
+        raise OSError('PNG encoder failed')
+
+    monkeypatch.setattr(Image.Image, 'save', fail)
+    sessions.optimize_png(path)
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_png_optimization_preserves_high_bit_depth(tmp_path):
+    from PIL import Image
+
+    path = tmp_path / '16-bit.png'
+    Image.new('I;16', (32, 32), 257).save(path, compress_level=0)
+    original = path.read_bytes()
+    assert original[24] == 16
+    sessions.optimize_png(path)
+    assert path.read_bytes() == original
 
 
 def test_target_detects_stopped_process_before_sending_business_action(monkeypatch, ws, tmp_path):
@@ -252,6 +425,8 @@ def worker_harness(monkeypatch, ws, request):
                 'session_id': sid, 'instance_id': uuid.uuid4().hex, 'url': 'http://localhost:5173/',
                 'services': [], 'auth_name': 'test' if 'auth' in options else None, 'offline': True, 'visual': None,
                 'timeout_ms': 100, 'generation': sessions.launches.gate()}
+    if 'trace' in options:
+        settings['trace'] = options['trace']
     save(directory / 'settings.json', settings)
 
     class Journal:
@@ -274,6 +449,7 @@ def worker_harness(monkeypatch, ws, request):
 
     class Engine:
         def __init__(self, *args, **kwargs):
+            assert kwargs['trace'] is options.get('trace', False)
             self.identities = [fingerprint(os.getpid())]
             self.endpoint = 'ws://127.0.0.1:1/owned'
             self.viewport_size = {'width': 1440, 'height': 900}
@@ -292,7 +468,18 @@ def worker_harness(monkeypatch, ws, request):
                 error = KitError('Native action failed: outcome_unknown')
                 error.details = {'outcome_unknown': True}
                 raise error
+            if command == ['click', '#unexpected']:
+                raise RuntimeError('private runtime details')
+            if command == ['get', 'text', '#large']:
+                return {'success': True, 'data': 'x' * (sessions.MAX_BYTES // 2)}
             return {'success': True, 'data': {'text': 'controlled-private-input'}}
+
+        def exec_screenshot(self, command, observation_id, reference_token):
+            calls.append(command)
+            path = observation_id + '.png'
+            if '--ready-selector' in command:
+                raise sessions.PageNotReady({'reason': 'target_missing'}, [path])
+            return {'data': {}, 'images': [path]}
 
         def call(self, action, **values):
             calls.append((action, values))
@@ -387,6 +574,69 @@ def test_coordinator_delivers_explicit_read_without_persisting_body(worker_harne
     latest = h.ws.state / 'observations/controlled-operation/latest.json'
     assert 'controlled-private-input' not in latest.read_text()
     assert read(latest)['status'] == 'ok'
+
+
+@pytest.mark.parametrize('worker_harness', [{}, {'trace': True}], indirect=True)
+def test_batch_returns_ordered_steps_and_images_without_persisting_page_data(worker_harness):
+    h = worker_harness
+    commands = [['get', 'text', '#panel'], ['screenshot'], ['screenshot']]
+    payload = {'id': 'batch-once', 'op': 'batch', 'commands': commands}
+    result = sessions.request(h.ws, h.sid, payload, timeout=2)
+    assert result['status'] == 'ok'
+    live = read(h.ws.state / 'native-browsers' / (h.sid + '.json'))
+    expected = 'chrome-trace-events+gzip' if read(h.directory / 'settings.json').get('trace') else 'none'
+    assert result['trace_format'] == live['trace_format'] == expected
+    first, second, third = result['steps']
+    assert first == {'index': 0, 'command': 'get', 'status': 'ok', 'images': [],
+                     'data': {'text': 'controlled-private-input'}}
+    assert [step['index'] for step in (second, third)] == [1, 2]
+    assert result['images'] == second['images'] + third['images']
+    assert len(set(result['images'])) == 2
+    latest = read(h.ws.state / 'observations/controlled-operation/latest.json')
+    assert all('data' not in step for step in latest['steps'])
+    assert 'controlled-private-input' not in json.dumps(latest)
+    assert sessions.request(h.ws, h.sid, payload, timeout=2)['status'] == 'blocked'
+    assert h.calls == commands
+
+
+@pytest.mark.parametrize('failing_command,expected', [
+    (['click', '#unknown'], 'outcome_unknown'),
+    (['click', '#unexpected'], 'Native request failed'),
+    (['screenshot', '--ready-selector', '#missing'], 'The expected page element did not appear'),
+])
+def test_batch_stops_at_first_failure_and_keeps_prior_images(worker_harness, failing_command, expected):
+    h = worker_harness
+    commands = [['screenshot'], failing_command, ['click', '#never']]
+    result = sessions.request(h.ws, h.sid, {'op': 'batch', 'commands': commands}, timeout=2)
+    first, failure = result['steps']
+    assert first['status'] == 'ok'
+    assert failure['status'] == result['status'] == 'blocked'
+    assert expected in result['error'] == failure['error']
+    assert result['images'] == first['images'] + failure['images']
+    assert h.calls == commands[:2]
+    if failing_command[0] == 'screenshot':
+        assert result['page_check'] == failure['page_check'] == {'reason': 'target_missing'}
+        assert failure['images'] == failure['diagnostic_images']
+    if expected == 'outcome_unknown':
+        assert h.updates == [('controlled-operation', {'requires_resolution': True})]
+
+
+@pytest.mark.parametrize('commands', [[], {}, [['snapshot']] * 51, [['snapshot'], 'click'], [[]], [['click', None]], [['click', '\x00']]])
+def test_batch_rejects_invalid_command_arrays_before_running_anything(worker_harness, commands):
+    h = worker_harness
+    result = sessions.request(h.ws, h.sid, {'op': 'batch', 'commands': commands}, timeout=2)
+    assert result['status'] == 'blocked'
+    assert 'command token arrays' in result['error']
+    assert not h.calls
+
+
+def test_batch_response_keeps_transport_size_limit(worker_harness):
+    h = worker_harness
+    command = ['get', 'text', '#large']
+    result = sessions.request(h.ws, h.sid, {'op': 'batch', 'commands': [command, command]}, timeout=2)
+    assert result['status'] == 'blocked'
+    assert result['error'] == 'Response too large; narrow the request'
+    assert h.calls == [command, command]
 
 
 def test_unresponsive_unauthenticated_client_does_not_block_other_clients(worker_harness):

@@ -2,14 +2,14 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
 from contextlib import ExitStack
 from pathlib import Path
 
-from filelock import Timeout
 
-from .core import KitError, Workspace, init_workspace, read, safe_name
+def Workspace(root='.', environment=None):
+    from .core import Workspace as workspace
+    return workspace(root, environment)
 
 
 def parser():
@@ -74,7 +74,10 @@ def parser():
             elif module == 'browser' and action == 'exec':
                 cmd.add_argument('--session', help='Owned native session; default is workspace/environment/actor')
                 cmd.add_argument('--page', choices=['target', 'reference'], default='target')
-                cmd.add_argument('--stdin', action='store_true', help='Read private JSON request with command tokens from stdin')
+                source = cmd.add_mutually_exclusive_group()
+                source.add_argument('--stdin', action='store_true', help='Read private JSON request with command tokens from stdin')
+                source.add_argument('--batch', action='store_true', help='Read a JSON array of command token arrays from stdin and execute sequentially')
+                cmd.add_argument('--compact', action='store_true', help='Return compact exec output without repetitive session metadata')
                 cmd.add_argument('command', nargs=argparse.REMAINDER,
                                  help='Supported browser command after -- (e.g. screenshot --ready-selector CSS)')
             elif module == 'browser' and action in ('up', 'observe'):
@@ -84,6 +87,7 @@ def parser():
                 cmd.add_argument('--service', action='append', default=[], help='Prepare and hold declared services and dependencies')
                 cmd.add_argument('--auth', help='Existing private authentication adapter')
                 cmd.add_argument('--timeout-ms', type=int, default=10000)
+                cmd.add_argument('--trace', action='store_true', help='Record gzipped Chrome CDP trace for this session (off by default)')
                 if action == 'up':
                     continue
                 cmd.add_argument('--adapter', help='Legacy Python adapter; requires explicit playwright backend')
@@ -160,6 +164,8 @@ def parser():
 
 
 def dispatch(args):
+    from .core import KitError, init_workspace, read
+
     if args.module == 'resources':
         explicit = bool(args.environment or getattr(args, '_explicit_workspace', False) or getattr(args, '_explicit_environment', False))
         if args.action == 'keep' or (args.action == 'clean' and args.apply):
@@ -309,13 +315,26 @@ def dispatch(args):
         summary, _ = authenticate(ws, args.name, args.action)
         return summary
     if args.module == 'browser':
-        from .browser import manage
         if args.action == 'exec':
-            from .native_sessions import request, session_key
-            message = json.load(sys.stdin) if args.stdin else {'op': 'exec', 'page': args.page, 'command': args.command[1:] if args.command[:1] == ['--'] else args.command}
+            from .native_sessions import MAX_BYTES, request, session_key
+            command = args.command[1:] if args.command[:1] == ['--'] else args.command
+            if (args.batch or args.stdin) and hasattr(sys.stdin, 'reconfigure'):
+                sys.stdin.reconfigure(encoding='utf-8')
+            if args.batch:
+                if command:
+                    raise KitError('--batch reads commands from stdin and cannot be combined with command tokens')
+                body = sys.stdin.read(MAX_BYTES + 1)
+                if len(body.encode('utf-8')) > MAX_BYTES:
+                    raise KitError('Native request exceeds 256 KiB')
+                message = {'op': 'batch', 'page': args.page, 'commands': json.loads(body)}
+            elif args.stdin:
+                message = json.load(sys.stdin)
+            else:
+                message = {'op': 'exec', 'page': args.page, 'command': command}
             return request(ws, args.session or session_key(ws), message)
+        from .browser import manage
         options = {'url': args.url, 'services': args.service, 'auth': args.auth, 'offline': args.offline,
-                   'timeout_ms': args.timeout_ms, 'sid': args.session} if args.action == 'up' else {'sid': args.session}
+                   'timeout_ms': args.timeout_ms, 'sid': args.session, 'trace': args.trace} if args.action == 'up' else {'sid': args.session}
         return manage(ws, args.action, backend=args.backend, **options)
     from .runner import run
     result = []
@@ -347,9 +366,9 @@ def main(argv=None):
         from . import __version__
         expected = os.environ.pop('ECHO_KIT_EXPECTED_VERSION', None)
         if expected and expected != __version__:
+            from .core import KitError
             raise KitError('Resolved tool version differs from the prepared version')
-        from . import launches, updates
-        forwarded_generation = os.environ.pop(launches.FORWARDED_GENERATION, None)
+        forwarded_generation = os.environ.pop('ECHO_KIT_FORWARDED_GENERATION', None)
         route_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
         for name in ('--workspace', '--environment', '--actor'):
             route_parser.add_argument(name)
@@ -360,23 +379,30 @@ def main(argv=None):
         route, _ = route_parser.parse_known_args(raw)
         if (any(x == '--task' or x.startswith('--task=') or x == '--policy' or x.startswith('--policy=') for x in raw)
                 or route.module == 'task' or (route.module == 'updates' and route.action == 'apply')):
+            from .core import KitError
             raise KitError('Project version tasks and policies were removed. Use echo-kit directly; '
                            'run updates setup once to migrate an old project entry. Preserve historical records.')
-        diagnostic = ((route.module is None and any(x in ('--help', '-h') for x in raw))
+        options = raw[:raw.index('--')] if '--' in raw else raw
+        diagnostic = (any(x in ('--version', '--help', '-h') for x in options)
                       or route.module == 'emergency' or (route.module, route.action) == ('browser', 'exec')
                       or (route.module, route.action) in (('runtime', 'info'), ('updates', 'check')))
         discovery = None
         if diagnostic:
-            os.environ.pop(updates.FORWARDED, None)
+            forwarded_version = os.environ.pop('ECHO_KIT_FORWARDED_VERSION', None)
             os.environ.pop('ECHO_KIT_SOURCE_VERSION', None)
             os.environ.pop('ECHO_KIT_UPDATE_ROUTE', None)
-        if not diagnostic:
+            if route.module is None and '--version' in options and forwarded_version and forwarded_version != __version__:
+                from .core import KitError
+                raise KitError('Forwarded runtime does not match the prepared version')
+        else:
+            from . import updates
             can_launch = (route.module in ('auth', 'lab', 'verify')
                           or (route.module, route.action) in (('services', 'up'), ('services', 'restart'),
                                                              ('browser', 'up'), ('browser', 'observe'), ('runs', 'cleanup'))
                           or ((route.module, route.action) == ('resources', 'clean')
                               and any(x == '--apply' or x.startswith('--apply=') for x in raw)))
-            if can_launch and not any(x in ('--help', '-h') for x in raw):
+            if can_launch:
+                from . import launches
                 inherited = forwarded_generation if os.environ.get(updates.FORWARDED) else None
                 admission.enter_context(launches.scope(inherited))
             child_code, discovery = updates.startup(raw, route.offline)
@@ -399,16 +425,25 @@ def main(argv=None):
             return observe(args)
         result = dispatch(args)
         code = exit_code(result)
-    except (KitError, Timeout, OSError, ValueError, KeyError) as error:
-        result, code = {'status': 'blocked', 'error': str(error), **getattr(error, 'details', {})}, 2
+    except Exception as error:
+        from .core import KitError
+        filelock = sys.modules.get('filelock')
+        if not (isinstance(error, (KitError, OSError, ValueError, KeyError))
+                or (filelock is not None and isinstance(error, filelock.Timeout))):
+            raise
+        result = {'status': 'blocked', 'error': str(error), **getattr(error, 'details', {})}
         code = exit_code(result)
     except KeyboardInterrupt:
         result, code = {'status': 'interrupted'}, 130
     finally:
         admission.close()
     output_args = args or route
-    streaming = (getattr(output_args, 'module', None), getattr(output_args, 'action', None)) == ('browser', 'observe')
-    if streaming:
+    command = (getattr(output_args, 'module', None), getattr(output_args, 'action', None))
+    compact = command == ('browser', 'exec') and getattr(output_args, 'compact', False)
+    if compact:
+        fields = ('status', 'data', 'images', 'steps', 'error', 'unverified', 'page_check', 'elapsed_ms')
+        result = {key: result[key] for key in fields if key in result and (key != 'images' or result[key])}
+    if command == ('browser', 'observe') or (compact and args.json):
         print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
     elif (args is not None and args.json) or (args is None and '--json' in raw):
         print(json.dumps(result, ensure_ascii=False, indent=2))

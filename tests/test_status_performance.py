@@ -54,7 +54,8 @@ def test_large_history_only_inspects_unfinished_processes(tmp_path, monkeypatch)
     assert result['s1']['occupants'][0]['state'] == 'needs_cleanup'
     assert result['s1']['occupants'][0]['children_alive']
     assert empty in {r['id'] for r in journal.list(unfinished=True)}
-    assert len(list(journal.root.glob('*.json'))) == 7203  # history remains intact
+    assert len(list(journal.root.glob('*.json'))) == 7202  # includes legacy history
+    assert len(list(journal.archive.glob('*.json'))) == 1
 
 
 def test_unfinished_cli_preserves_history_and_empty_operations(tmp_path, monkeypatch, capsys):

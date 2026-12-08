@@ -249,6 +249,8 @@ def observe(args):
     from .browser import selected_backend
     if selected_backend(ws, getattr(args, 'backend', None)) == 'agent-browser':
         return native_observe(ws, args)
+    if getattr(args, 'trace', False):
+        raise KitError('--trace requires the native agent-browser backend')
     ws.cfg['browser'] = {**ws.cfg.get('browser', {}), 'backend': 'playwright'}
     session(ws, args)
     return 0
@@ -265,9 +267,9 @@ def native_observe(ws, args):
     ws.cfg['browser'] = {**ws.cfg.get('browser', {}), 'backend': 'agent-browser'}
     info = native_sessions.start(ws, url=args.url, services=args.service, auth=args.auth,
                                  offline=args.offline, visual=visual, timeout_ms=args.timeout_ms,
-                                 session_id=args.session)
+                                 session_id=args.session, trace=getattr(args, 'trace', False))
     print(json.dumps({'protocol': 1, 'event': 'ready', 'status': 'ready', 'version': __version__, **info,
-                     'capabilities': ['observe', 'inspect', 'reference', 'compare', 'exec', 'navigate', 'reload', 'close'],
+                     'capabilities': ['observe', 'inspect', 'reference', 'compare', 'exec', 'batch', 'navigate', 'reload', 'close'],
                      'reply_file': str(Path(info['output_dir']) / 'latest.json'), 'python_executable': sys.executable}), flush=True)
     seen = set()
     closed = False

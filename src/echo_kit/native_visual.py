@@ -116,7 +116,7 @@ def _pair(reference, actual, path):
         result = Image.new('RGB', (a.width + b.width, height), 'white')
         result.paste(a.convert('RGB'), (0, 0))
         result.paste(b.convert('RGB'), (a.width, 0))
-        result.save(path)
+        result.save(path, optimize=True)
         return a.size == b.size
 
 

@@ -461,7 +461,7 @@ def test_transient_windows_metadata_swap_is_bounded(tmp_path, monkeypatch):
     monkeypatch.setattr(core.os, 'replace', transient)
     monkeypatch.setattr(core.time, 'sleep', waits.append)
     save(file, {'generation': 'after'})
-    assert len(attempts) == 3 and waits == [.01, .01]
+    assert len(attempts) == 3 and waits == [.01, .02]
     assert read(file) == {'generation': 'after'}
     def permanent(*args):
         error = PermissionError('permanent denial')
@@ -471,4 +471,4 @@ def test_transient_windows_metadata_swap_is_bounded(tmp_path, monkeypatch):
     waits.clear()
     with pytest.raises(PermissionError):
         save(file, {'generation': 'never-committed'})
-    assert len(waits) == 5 and read(file) == {'generation': 'after'}
+    assert len(waits) == 14 and read(file) == {'generation': 'after'}

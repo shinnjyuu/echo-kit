@@ -214,5 +214,13 @@
     "applies_when": "Visual acceptance opens a blank page, a login redirect or a page whose expected element has yet to render.",
     "steps": "Wait for a page-specific visible marker in the same acceptance session. On a blocked result, inspect page_check and diagnostic_images before continuing. Deliver observed changes only after a meaningful current capture and the relevant action checks.",
     "no_change_when": "Service reachability checks and existing adapter result files continue to work. Element screenshots retain their capture behavior; arbitrary business scripts opt into page readiness."
+  },
+  {
+    "version": "1.1.0",
+    "changes": "Native Chrome tracing is now opt-in and gzip-compressed; PNG screenshots are losslessly optimized; finished operations archive automatically; CLI imports are lazy and native runtime checks use fast size/mtime validation; PyPI checks cache successful results for 30 minutes and support explicit HTTPS mirrors; browser exec adds --batch and --compact, URL-only browser up reuses live sessions, Playwright moves to an optional extra, and compact guides/Skills are trimmed by ~60%.",
+    "configuration": "Set browser.trace = true or pass --trace to record trace-*.json.gz. Install shinnjyuu-echo-kit[playwright] for explicit Playwright compatibility. Optional env vars: ECHO_KIT_UPDATE_CHECK_TTL (default 1800s), ECHO_KIT_UPDATE_TIMEOUT (default 5s), and ECHO_KIT_INDEX_URL (HTTPS mirror).",
+    "applies_when": "Reducing observation disk usage and CLI latency, running multi-step native browser actions with Codex/GPT, configuring a PyPI mirror, or refreshing older global entries.",
+    "steps": "Upgrade the global entry once with uv tool install --upgrade shinnjyuu-echo-kit. Use browser exec --batch --compact for multi-step checks and browser up --url URL to navigate an active session. Use updates check --refresh to bypass cached checks. Read archived operations via operations show ID or unfiltered operations list. Re-export old project Skills to an empty directory and compare/merge.",
+    "no_change_when": "Existing adapters, services, cases, and explicit Playwright compatibility workflows keep their contracts once the optional extra is installed. Existing browser sessions keep their runtime versions until closed, and guide JSON still includes full release notes."
   }
 ]

@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from filelock import FileLock, Timeout
 
-from .core import KitError, read, save, safe_name
+from .core import KitError, _retry_windows_sharing, read, save, safe_name
 from .processes import fingerprint, identity_exited, matches
 
 _held = ContextVar('echo_operations', default=())
@@ -125,6 +125,7 @@ class ResourceBusy(KitError):
 class Journal:
     def __init__(self):
         self.root = data_root() / 'operations'
+        self.archive = self.root / 'archive'
         self.root.mkdir(parents=True, exist_ok=True)
 
     def lock(self):
@@ -144,12 +145,33 @@ class Journal:
             if current == oid:
                 held[resource] = 'shared'
 
-    def file(self, oid):
+    def _active_file(self, oid):
         return self.root / (safe_name(oid) + '.json')
 
+    def file(self, oid):
+        active = self._active_file(oid)
+        archived = self.archive / active.name
+        return archived if not active.exists() and archived.exists() else active
+
+    def _save(self, record):
+        active = self._active_file(record['id'])
+        archived = self.archive / active.name
+        # Publish the new record before removing its old location so readers
+        # always find a copy, and a failed archive write leaves the lease intact.
+        if record['state'] == 'finished' and not record['held']:
+            save(archived, record)
+            _retry_windows_sharing(lambda: active.unlink(missing_ok=True))
+        else:
+            save(active, record)
+            _retry_windows_sharing(lambda: archived.unlink(missing_ok=True))
+
     def _read(self, oid):
+        active = self._active_file(oid)
+        missing = object()
         try:
-            value = read(self.file(oid))
+            value = read(active, missing)
+            if value is missing:
+                value = read(self.archive / active.name)
         except (OSError, ValueError) as error:
             raise KitError('Cannot read operation record: ' + oid) from error
         if value is None:
@@ -180,9 +202,16 @@ class Journal:
         value['query'] = 'echo-kit operations show ' + value['id']
         return value
 
+    def _paths(self, unfinished=False):
+        paths = {path.stem: path for path in self.root.glob('*.json')}
+        if not unfinished and self.archive.is_dir():
+            for path in self.archive.glob('*.json'):
+                paths.setdefault(path.stem, path)
+        return [paths[oid] for oid in sorted(paths)]
+
     def list(self, unfinished=False):
         result = []
-        for path in sorted(self.root.glob('*.json')):
+        for path in self._paths(unfinished):
             value = self._read(path.stem)
             if unfinished and value['state'] == 'finished' and value['held'] == {}:
                 continue
@@ -208,14 +237,14 @@ class Journal:
                       'state': 'running', 'events': [{'time': time.time(), 'action': action, 'state': 'started'}]}
             if admitted_generation() is not None:
                 record['launch_generation'] = admitted_generation()
-            save(self.file(oid), record)
+            save(self._active_file(oid), record)
             return oid
 
     def update(self, oid, **fields):
         with self.lock():
-            record = read(self.file(oid))
+            record = self._read(oid)
             record.update(fields)
-            save(self.file(oid), record)
+            self._save(record)
 
     def release_builds(self, oid):
         with self.lock():
@@ -251,7 +280,7 @@ class Journal:
 
     def release(self, oid, result='completed', retain=False):
         with self.lock():
-            record = read(self.file(oid))
+            record = self._read(oid)
             children = record.get('children', [])
             live_children = (any(not identity_exited(child) for child in children) if result == 'emergency_interrupted'
                              else any(matches(child) for child in children))
@@ -260,7 +289,7 @@ class Journal:
             record['events'].append({'time': time.time(), 'action': record['action'], 'state': record['state']})
             if not retain:
                 record.update(held={}, finished=time.time())
-            save(self.file(oid), record)
+            self._save(record)
 
     def release_after_emergency(self, records, uncertain_operations):
         """Reclaim only proven abandoned reservations with no pending business cleanup."""
@@ -286,7 +315,7 @@ class Journal:
                             continue
                         record.update(state='finished', held={}, finished=time.time(), result='emergency_stopped')
                         record['events'].append({'time': record['finished'], 'action': 'emergency.stop', 'state': 'finished'})
-                        save(self.file(record['id']), record)
+                        self._save(record)
                     except (KitError, OSError, ValueError, KeyError, TypeError):
                         unresolved.append(previous)
         except Timeout:
@@ -305,7 +334,7 @@ class Journal:
             record.update(held={}, state='finished', finished=time.time(), resolution_note=note,
                           result='manually_resolved')
             record['events'].append({'time': time.time(), 'action': 'manual_resolution', 'state': 'finished'})
-            save(self.file(oid), record)
+            self._save(record)
         return record
 
     def claim_cleanup(self, oid, ws, path):

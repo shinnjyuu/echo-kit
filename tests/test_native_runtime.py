@@ -1,5 +1,6 @@
 import hashlib
 import io
+import os
 import stat
 import threading
 import zipfile
@@ -9,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from echo_kit import native_runtime as runtime
-from echo_kit.core import KitError
+from echo_kit.core import KitError, save
 
 
 def fake_assets(monkeypatch):
@@ -190,6 +191,81 @@ def test_archive_rejects_symlinks(tmp_path):
         runtime._extract(archive, destination)
 
 
+@pytest.fixture
+def receipt_installation(tmp_path):
+    spec = {'executable': 'chrome/chrome.exe', 'sha256': '1' * 64, 'archive': 'zip'}
+    executable = tmp_path / spec['executable']
+    executable.parent.mkdir()
+    executable.write_bytes(b'original')
+    receipt = runtime._receipt(tmp_path, spec)
+    save(tmp_path / 'receipt.json', receipt)
+    return tmp_path, spec, executable, receipt
+
+
+def test_matching_receipt_metadata_skips_hashing(receipt_installation, monkeypatch):
+    directory, spec, executable, receipt = receipt_installation
+    assert receipt['files'][spec['executable']]['mtime_ns'] == executable.stat().st_mtime_ns
+    monkeypatch.setattr(runtime, '_hash', lambda path: pytest.fail(f'Rehashed {path}'))
+    assert runtime._valid(directory, spec)
+
+
+@pytest.mark.parametrize('metadata', ['legacy', 'changed_mtime', 'strict'])
+def test_receipt_uses_hash_when_metadata_fast_path_is_unavailable(receipt_installation, monkeypatch, metadata):
+    directory, spec, executable, receipt = receipt_installation
+    if metadata == 'legacy':
+        del receipt['files'][spec['executable']]['mtime_ns']
+        save(directory / 'receipt.json', receipt)
+    elif metadata == 'changed_mtime':
+        info = executable.stat()
+        os.utime(executable, ns=(info.st_atime_ns, info.st_mtime_ns + 10**9))
+
+    original_hash = runtime._hash
+    calls = []
+
+    def hash_file(path):
+        calls.append(path)
+        return original_hash(path)
+
+    monkeypatch.setattr(runtime, '_hash', hash_file)
+    assert runtime._valid(directory, spec, verify_hashes=metadata == 'strict')
+    assert calls == [executable]
+
+
+def test_same_size_tampering_and_strict_verification(receipt_installation):
+    directory, spec, executable, _ = receipt_installation
+    info = executable.stat()
+    executable.write_bytes(b'tampered')
+    os.utime(executable, ns=(info.st_atime_ns, info.st_mtime_ns + 10**9))
+    assert not runtime._valid(directory, spec)
+    os.utime(executable, ns=(info.st_atime_ns, info.st_mtime_ns))
+    assert not runtime._valid(directory, spec, verify_hashes=True)
+
+
+def test_missing_receipt_file_entry_fails_verification(receipt_installation):
+    directory, spec, executable, _ = receipt_installation
+    executable.unlink()
+    assert not runtime._valid(directory, spec)
+
+
+@pytest.mark.parametrize('entry_info', [SimpleNamespace(st_mode=stat.S_IFLNK),
+                                        SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=0x400),
+                                        SimpleNamespace(st_mode=stat.S_IFIFO)])
+def test_dictionary_exception_rejects_links_and_special_files(receipt_installation, monkeypatch, entry_info):
+    directory, spec, executable, _ = receipt_installation
+    dictionaries = executable.parent / 'Dictionaries'
+    dictionaries.mkdir()
+    entry = dictionaries / 'en-US-10-2.bdic'
+    entry.write_bytes(b'test entry')
+    path_type = type(entry)
+    original_lstat = path_type.lstat
+
+    def lstat(path):
+        return entry_info if path == entry else original_lstat(path)
+
+    monkeypatch.setattr(path_type, 'lstat', lstat)
+    assert not runtime._valid(directory, spec)
+
+
 def test_installed_extra_files_invalidate_receipt(monkeypatch):
     fake_assets(monkeypatch)
     installed = runtime.prepare()
@@ -223,16 +299,15 @@ def test_dictionary_cache_exception_does_not_allow_other_extra_files(monkeypatch
         runtime.prepare(offline=True)
 
 
-def test_emergency_during_cache_verification_is_not_reported_as_corruption(monkeypatch):
-    fake_assets(monkeypatch)
-    runtime.prepare()
+def test_emergency_during_cache_verification_is_not_reported_as_corruption(receipt_installation, monkeypatch):
+    directory, spec, _, _ = receipt_installation
 
-    def cancelled(path):
+    def cancelled():
         raise runtime.launches.EmergencyInterrupted()
 
-    monkeypatch.setattr(runtime, '_hash', cancelled)
+    monkeypatch.setattr(runtime.launches, 'checkpoint', cancelled)
     with pytest.raises(runtime.launches.EmergencyInterrupted):
-        runtime.prepare(offline=True)
+        runtime._valid(directory, spec)
 
 
 def test_unsupported_platform_is_explicit(monkeypatch):

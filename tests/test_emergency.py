@@ -159,6 +159,21 @@ def test_local_abandoned_reservation_released_after_stop(tmp_path, children):
     assert journal.acquire(ws, 'services.up', {'service:fixture': 'exclusive'})
 
 
+def test_emergency_discovers_legacy_service_from_archived_operation(tmp_path, children):
+    ws = workspace(tmp_path)
+    service = children()
+    journal = Journal()
+    oid = journal.acquire(ws, 'fixture', {})
+    journal.release(oid)
+    assert journal.file(oid).parent == journal.archive
+    legacy = ws.state / 'services-legacy-test.json'
+    save(legacy, {'api': {'identity': fingerprint(service.pid)}})
+
+    result = emergency.stop_all()
+    assert result['counts']['stopped'] == 1
+    assert service.poll() is not None and read(legacy) == {}
+
+
 def test_queued_start_cancelled_before_lock_releases_then_new_command_runs(tmp_path, monkeypatch):
     ws = workspace(tmp_path)
     shared_service(ws)

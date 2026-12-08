@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from echo_kit import operations
 from echo_kit.core import Workspace, KitError, init_workspace, read, save
 from echo_kit.operations import Journal, ResourceBusy, operation, service_resources, endpoint
 from echo_kit.processes import fingerprint
@@ -150,6 +151,102 @@ def test_resource_free_crashed_operation_can_be_confirmed(tmp_path):
     assert journal.show(oid)['result'] == 'manually_resolved'
     with pytest.raises(KitError, match='already released'):
         journal.resolve(oid, 'duplicate')
+
+
+@pytest.mark.parametrize(('finish', 'result'), [('release', 'completed'), ('resolve', 'manually_resolved'),
+                                               ('emergency', 'emergency_stopped')])
+def test_finished_operations_are_archived(tmp_path, finish, result):
+    ws = workspace(tmp_path)
+    journal = Journal()
+    oid = journal.acquire(ws, 'test', {'service:test': 'exclusive'})
+    active = journal.file(oid)
+    if finish == 'release':
+        journal.release(oid, retain=True)
+        assert journal.file(oid) == active and journal.show(oid)['held']
+        journal.release(oid)
+    else:
+        journal.update(oid, identity={**fingerprint(os.getpid()), 'created': 0})
+        if finish == 'resolve':
+            journal.resolve(oid, 'Confirmed no remaining work')
+        else:
+            candidates = journal.list(unfinished=True)
+            unresolved = journal.release_after_emergency(candidates, uncertain_operations={oid})
+            assert [r['id'] for r in unresolved] == [oid]
+            assert journal.file(oid) == active and journal.show(oid)['held']
+            assert journal.release_after_emergency(candidates, uncertain_operations=set()) == []
+
+    archived = journal.archive / active.name
+    assert not active.exists() and journal.file(oid) == archived
+    record = read(archived)
+    assert record['state'] == 'finished' and record['held'] == {} and record['result'] == result
+    assert journal.show(oid)['result'] == result
+    assert [r['id'] for r in journal.list()] == [oid]
+    assert journal.list(unfinished=True) == []
+
+
+def test_unfinished_scan_skips_archive_and_legacy_finished_records(tmp_path, monkeypatch):
+    ws = workspace(tmp_path)
+    journal = Journal()
+    archived = journal.acquire(ws, 'archived', {'service:test': 'exclusive'})
+    journal.release(archived)
+    record = read(journal.file(archived))
+    legacy = {**record, 'id': 'legacy-finished'}
+    save(journal.root / 'legacy-finished.json', legacy)
+
+    original_glob = Path.glob
+
+    def glob(path, pattern):
+        assert path != journal.archive, 'Archive was scanned for unfinished operations'
+        return original_glob(path, pattern)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'glob', glob)
+        assert journal.list(unfinished=True) == []
+        new_id = journal.acquire(ws, 'acquire', {'service:test': 'exclusive'})
+        assert [r['id'] for r in journal.list(unfinished=True)] == [new_id]
+
+    assert journal.show('legacy-finished')['state'] == 'finished'
+    assert [r['id'] for r in journal.list()] == sorted([archived, new_id, 'legacy-finished'])
+
+
+def test_active_record_wins_if_archive_also_contains_it(tmp_path):
+    ws = workspace(tmp_path)
+    journal = Journal()
+    resources = {'service:test': 'exclusive'}
+    oid = journal.acquire(ws, 'active', resources)
+    active = journal.file(oid)
+    record = read(active)
+    save(journal.archive / active.name, {**record, 'action': 'archived', 'held': {}, 'state': 'finished'})
+    assert journal.file(oid) == active
+    assert journal.show(oid)['action'] == 'active'
+    assert [r['action'] for r in journal.list()] == ['active']
+    with pytest.raises(ResourceBusy):
+        journal.acquire(ws, 'blocked', resources)
+    journal.release(oid)
+    assert not active.exists() and journal.show(oid)['action'] == 'active'
+
+
+def test_failed_archive_write_preserves_active_reservation(tmp_path, monkeypatch):
+    ws = workspace(tmp_path)
+    journal = Journal()
+    resources = {'service:test': 'exclusive'}
+    oid = journal.acquire(ws, 'test', resources)
+    active = journal.file(oid)
+
+    def fail_archive(path, record):
+        assert path.parent == journal.archive
+        raise OSError('archive write failed')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(operations, 'save', fail_archive)
+        with pytest.raises(OSError, match='archive write failed'):
+            journal.release(oid)
+
+    assert journal.file(oid) == active and journal.show(oid)['held'] == resources
+    with pytest.raises(ResourceBusy):
+        journal.acquire(ws, 'blocked', resources)
+    journal.release(oid)
+    assert journal.file(oid).parent == journal.archive
 
 
 def test_browser_shared_use_blocks_down_only(tmp_path):

@@ -11,7 +11,7 @@ import pytest
 from PIL import Image, ImageChops
 
 from echo_kit.core import KitError, Workspace, init_workspace
-from echo_kit.native_visual import NativeVisual, ReferenceServer
+from echo_kit.native_visual import NativeVisual, ReferenceServer, _pair
 from echo_kit.visual import configuration
 
 
@@ -109,6 +109,19 @@ def visual(ws, tmp_path, target=None):
             page.closed = True
     output = ws.state / 'observations/controlled'
     return NativeVisual(ws, output, target or Page(), factory, reference='原型 页面/index.html', spec='spec.md'), created
+
+
+def test_pair_saves_optimized_png_with_original_pixels(tmp_path):
+    ref, actual, pair = (tmp_path / name for name in ('ref.png', 'actual.png', 'pair.png'))
+    Image.new('RGB', (80, 70), 'red').save(ref)
+    Image.new('RGB', (80, 70), 'blue').save(actual)
+    assert _pair(ref, actual, pair) is True
+    with Image.open(pair) as result:
+        expected = Image.new('RGB', (160, 70), 'red')
+        expected.paste('blue', (80, 0, 160, 70))
+        assert result.tobytes() == expected.tobytes()
+        expected.save(tmp_path / 'default.png')
+    assert pair.stat().st_size < (tmp_path / 'default.png').stat().st_size
 
 
 def test_read_only_temporary_reference_server_rejects_private_paths(ws):

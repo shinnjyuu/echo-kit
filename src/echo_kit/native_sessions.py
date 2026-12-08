@@ -1,4 +1,5 @@
 """Owned native browser sessions; short clients never own persistent reservations."""
+import gzip
 import hashlib
 import json
 import math
@@ -12,7 +13,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from multiprocessing.connection import Client, Listener, AuthenticationError
@@ -27,6 +28,7 @@ from .page_readiness import PageNotReady
 from .processes import fingerprint, matches, kill_tree, alive
 
 MAX_BYTES = 262144
+MAX_BATCH_COMMANDS = 50
 
 
 def close_connection(connection):
@@ -70,10 +72,14 @@ def control(ws, sid):
 
 
 def private_directory(path):
+    existed = os.name == 'nt' and path.is_dir()
     path.mkdir(parents=True, exist_ok=True)
     if os.name != 'nt':
         path.chmod(0o700)
     else:
+        sentinel = path / '.echo-acl'
+        if existed and sentinel.is_file():
+            return
         # Restrict tokens/profiles even in a workspace on a broadly readable drive.
         import getpass
         result = subprocess.run(['icacls', str(path), '/inheritance:r', '/grant:r',
@@ -81,6 +87,31 @@ def private_directory(path):
                                 creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
         if result.returncode:
             raise KitError('Could not protect native browser control directory')
+        sentinel.touch()
+
+
+def optimize_png(path: Path):
+    candidate = None
+    try:
+        from PIL import Image
+        with path.open('rb') as source, Image.open(source) as image:
+            if image.format != 'PNG' or getattr(image, 'is_animated', False):
+                return
+            # Pillow decodes 16-bit RGB(A) PNGs as 8-bit pixels.
+            source.seek(24)  # Bit depth in the PNG IHDR chunk.
+            if source.read(1) not in (b'\x01', b'\x02', b'\x04', b'\x08'):
+                return
+            with tempfile.NamedTemporaryFile(dir=path.parent, suffix='.png', delete=False) as temporary:
+                candidate = Path(temporary.name)
+                image.save(temporary, format='PNG', optimize=True)
+        if candidate.stat().st_size < path.stat().st_size:
+            os.replace(candidate, path)
+    except Exception:
+        pass  # Screenshot capture has already succeeded.
+    finally:
+        if candidate is not None:
+            with suppress(OSError):
+                candidate.unlink(missing_ok=True)
 
 
 def _record(ws, sid):
@@ -96,9 +127,12 @@ def validate_scope(ws, record):
 def receipt(response, operation):
     # Explicit page reads can return private form values. Deliver them to the client,
     # but do not turn their body into a persistent ordinary receipt/log.
-    if operation == 'exec':
-        return {key: value for key, value in response.items() if key != 'data'}
-    return response
+    if operation not in ('exec', 'batch'):
+        return response
+    saved = {key: value for key, value in response.items() if key != 'data'}
+    if 'steps' in saved:
+        saved['steps'] = [{key: value for key, value in step.items() if key != 'data'} for step in saved['steps']]
+    return saved
 
 
 class _AuthenticationDeadline:
@@ -236,6 +270,7 @@ def request(ws, sid, payload, timeout=None):
     private = read(control(ws, sid) / 'connection.json', {})
     if private.get('instance_id') != record.get('instance_id'):
         raise KitError('Native session control identity changed')
+    connection_timeout = timeout
     if timeout is None:
         timeout = 60
         # Keep the control client alive for the worker's declared observation budget.
@@ -246,8 +281,17 @@ def request(ws, sid, payload, timeout=None):
                 timeout = max(timeout, 4 * limit_ms / 1000 + 10)
             elif payload.get('op') == 'exec' and isinstance(command, list) and command[:1] == ['screenshot']:
                 timeout = max(timeout, 2 * limit_ms / 1000 + 10)
+            elif payload.get('op') == 'navigate':
+                timeout = max(timeout, limit_ms / 1000 + 10)
+            elif payload.get('op') == 'batch':
+                commands = payload.get('commands')
+                if isinstance(commands, list) and 1 <= len(commands) <= MAX_BATCH_COMMANDS:
+                    screenshots = sum(isinstance(cmd, list) and cmd[:1] == ['screenshot'] for cmd in commands)
+                    timeout = max(timeout, (len(commands) + screenshots) * limit_ms / 1000 + 3 * screenshots + 10)
+                    connection_timeout = 60
     connection = connect_client(private['address'], family=private['family'],
-                                authkey=bytes.fromhex(private['token']), timeout=timeout)
+                                authkey=bytes.fromhex(private['token']),
+                                timeout=timeout if connection_timeout is None else connection_timeout)
     try:
         if not isinstance(payload, dict):
             raise KitError('Native request must be a JSON object')
@@ -275,7 +319,8 @@ def start(ws, **options):
         return _start(ws, **options)
 
 
-def _start(ws, *, url='about:blank', services=(), auth=None, auth_state=None, offline=False, visual=None, timeout_ms=10000, session_id=None):
+def _start(ws, *, url='about:blank', services=(), auth=None, auth_state=None, offline=False, visual=None,
+           timeout_ms=10000, session_id=None, trace=None):
     from .observer_cli import require_private_output
     from .browser import selected_backend
     from .tray import _scope as tray_scope
@@ -289,26 +334,39 @@ def _start(ws, *, url='about:blank', services=(), auth=None, auth_state=None, of
         validate_url(url)
     if type(timeout_ms) is not int or not 1 <= timeout_ms <= 120000:
         raise KitError('Native timeout must be 1..120000 milliseconds')
-    if type(ws.cfg.get('browser', {}).get('headless', False)) is not bool:
+    cfg = ws.cfg.get('browser', {})
+    if type(cfg.get('headless', False)) is not bool:
         raise KitError('browser.headless must be a boolean')
+    configured_trace = cfg.get('trace', False)
+    if type(configured_trace) is not bool:
+        raise KitError('browser.trace must be a boolean')
+    effective_trace = trace is True or configured_trace
     sid = session_id or session_key(ws)
     directory = control(ws, sid)
+
+    def reuse(old):
+        if visual or services or auth or auth_state or (trace is True and old.get('trace_format') != 'chrome-trace-events+gzip'):
+            raise KitError('Session already running; close it before changing preparation or tracing')
+        result = {**old, 'reused': True}
+        if url != 'about:blank':
+            response = request(ws, sid, {'op': 'navigate', 'url': url})
+            if response['status'] != 'ok':
+                raise KitError(response.get('error', 'Native navigation failed'))
+            result['navigated_url'] = url
+        return result
+
     old = _record(ws, sid)
     if old:
         validate_scope(ws, old)
         if inspect_record(old)['state'] == 'running':
-            if url != 'about:blank' or visual or services or auth or auth_state:
-                raise KitError('Session already running; use explicit exec navigation or close it before changing preparation')
-            return old
+            return reuse(old)
     private_directory(directory)
     with FileLock(str(directory / 'startup.lock'), timeout=60):
         old = _record(ws, sid)
         if old:
             validate_scope(ws, old)
         if old and inspect_record(old)['state'] == 'running':
-            if url != 'about:blank' or visual or services or auth or auth_state:
-                raise KitError('Session already running; use explicit exec navigation or close it before changing preparation')
-            return old
+            return reuse(old)
         if old and inspect_record(old)['state'] == 'unknown':
             raise KitError('Previous native session has unconfirmed processes; inspect it before starting again')
         require_private_output(ws)
@@ -316,7 +374,7 @@ def _start(ws, *, url='about:blank', services=(), auth=None, auth_state=None, of
                     'started': (tray_scope.get() or {}).get('started', time.time()),
                     'session_id': sid, 'instance_id': uuid.uuid4().hex, 'url': url,
                     'services': list(services), 'auth_name': auth, 'offline': offline,
-                    'auth_state': auth_state,
+                    'auth_state': auth_state, 'trace': effective_trace,
                     'visual': visual, 'timeout_ms': timeout_ms, 'generation': launches.admitted_generation() or launches.gate()}
         save(directory / 'settings.json', settings)
         for name in ('ready.json', 'connection.json'):
@@ -345,9 +403,10 @@ def _start(ws, *, url='about:blank', services=(), auth=None, auth_state=None, of
 
 
 class NativeTarget:
-    def __init__(self, ws, output, control_dir, runtime, timeout_ms=10000, headless=False):
+    def __init__(self, ws, output, control_dir, runtime, timeout_ms=10000, headless=False, trace: bool = False):
         self.ws, self.output, self.directory, self.runtime = ws, output, control_dir, runtime
         self.timeout_ms, self.headless = timeout_ms, headless
+        self.trace = trace
         self.viewport_size = {'width': 1440, 'height': 900}
         self.processes = []
         self.identities = []
@@ -451,6 +510,7 @@ class NativeTarget:
         data = self.call(**options).get('data')
         if not picture.is_file():
             raise KitError('Native screenshot was not written')
+        optimize_png(picture)
         issue = None
         if not options.get('selector') and not options.get('fullPage') and not options.get('annotate'):
             issue = viewport_issue(picture.read_bytes())
@@ -474,6 +534,7 @@ class NativeTarget:
                            annotate=False, format='png')
         if not path.is_file():
             raise KitError('Native screenshot was not written')
+        optimize_png(path)
         return {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'native': result.get('data')}
 
     def set_viewport(self, value):
@@ -522,6 +583,7 @@ class NativeTarget:
             chrome, identity = stack.enter_context(launches.process(self.ws, 'task', lambda: self._spawn(
                 arguments, stdout=errors, stderr=errors, **options)))
             self.processes.append(chrome); self.identities.append(identity)
+            tracing = False
             try:
                 deadline = time.monotonic() + 30
                 port_file = profile / 'DevToolsActivePort'
@@ -569,12 +631,22 @@ class NativeTarget:
                         time.sleep(.05)
                 self.set_viewport(self.viewport_size)
                 self.call('navigate', url=url)
-                self.call('trace_start')
+                if self.trace:
+                    self.call('trace_start')
+                    tracing = True
                 yield self
             finally:
                 try:
-                    if len(self.processes) > 1 and all(p.poll() is None for p in self.processes):
-                        self.call('trace_stop', path=str(self.output / ('trace-' + self.directory.name + '.json')))
+                    if tracing and all(p.poll() is None for p in self.processes):
+                        raw_trace = self.output / ('trace-' + self.directory.name + '.json')
+                        compressed = raw_trace.with_suffix('.json.gz')
+                        if any(not path.resolve().is_relative_to(self.output.resolve()) for path in (raw_trace, compressed)):
+                            raise KitError('Native trace must remain in the owned observation directory')
+                        self.call('trace_stop', path=str(raw_trace))
+                        if raw_trace.is_file():
+                            with raw_trace.open('rb') as source, gzip.open(compressed, 'wb', compresslevel=6) as destination:
+                                shutil.copyfileobj(source, destination)
+                            raw_trace.unlink()
                 finally:
                     failures = []
                     for proc, identity in reversed(list(zip(self.processes, self.identities))):
@@ -603,6 +675,39 @@ class NativeTarget:
                         raise error
 
 
+def _execute_command(active, command, observation_id, reference_token):
+    if isinstance(command, list) and command[:1] == ['screenshot']:
+        return active.exec_screenshot(command, observation_id, reference_token)
+    return {'data': active.command(command).get('data')}
+
+
+def _request_error(error, oid, record):
+    if isinstance(error, PageNotReady):
+        return {'status': 'blocked', 'error': str(error), **error.details}
+    details = getattr(error, 'details', {})
+    if details.get('outcome_unknown') or details.get('cleanup_unconfirmed') or 'outcome_unknown' in str(error):
+        Journal().update(oid, requires_resolution=True)
+        record['cleanup_unconfirmed'] = True
+    return {'status': 'blocked', 'error': str(error) if isinstance(error, KitError) else 'Native request failed', 'images': []}
+
+
+def _execute_batch(active, commands, observation_id, reference_token, response, record):
+    steps = response['steps'] = []
+    for index, command in enumerate(commands):
+        step = {'index': index, 'command': command[0], 'status': 'ok', 'images': []}
+        steps.append(step)
+        try:
+            step.update(_execute_command(active, command, f'{observation_id}-{index}', reference_token))
+        except Exception as error:
+            failure = _request_error(error, response['operation_id'], record)
+            step.update(failure)
+            step['images'].extend(failure.get('diagnostic_images', []))
+            response['images'].extend(step['images'])
+            response.update({key: value for key, value in failure.items() if key != 'images'})
+            break
+        response['images'].extend(step['images'])
+
+
 def worker(path):
     settings = read(path)
     if settings.get('auth_state') is not None:
@@ -613,13 +718,14 @@ def worker(path):
     ws.actor, ws.startup_progress = settings.get('actor'), False
     directory = Path(path).parent
     sid = settings['session_id']
+    trace = settings.get('trace', False)
     public_file = ws.state / 'native-browsers' / (sid + '.json')
     record = {'backend': 'agent-browser', 'session_id': sid, 'instance_id': settings['instance_id'],
               'workspace': str(ws.root), 'environment': ws.environment, 'actor': ws.actor,
               'identity': fingerprint(os.getpid()), 'children': [], 'status': 'starting',
               'version': __version__, 'headless': bool(ws.cfg.get('browser', {}).get('headless', False)),
               'timeout_ms': settings['timeout_ms'],
-              'trace_format': 'chrome-trace-events', 'endpoint': None, 'viewer_url': None}
+              'trace_format': 'chrome-trace-events+gzip' if trace else 'none', 'endpoint': None, 'viewer_url': None}
     from .browser import configuration_sources, LEGACY_FIELDS
     record['configuration_sources'] = configuration_sources(ws)
     record['unused_configuration_fields'] = [key for key in LEGACY_FIELDS if key in ws.cfg.get('browser', {})]
@@ -646,7 +752,8 @@ def worker(path):
                 if names:
                     manager._up_all(names, jobs)
                 auth = authenticate(ws, settings['auth_name'])[1] if settings['auth_name'] else settings.get('auth_state')
-                engine = NativeTarget(ws, output, directory / settings['instance_id'] / 'target', runtime, settings['timeout_ms'], record['headless'])
+                engine = NativeTarget(ws, output, directory / settings['instance_id'] / 'target', runtime,
+                                      settings['timeout_ms'], record['headless'], trace=trace)
                 with engine.running(settings['url']):
                     if auth:
                         state = storage_state(auth)
@@ -680,7 +787,7 @@ def worker(path):
                         @contextmanager
                         def reference_factory(url):
                             reference = NativeTarget(ws, output, directory / ('reference-' + uuid.uuid4().hex[:10]), runtime,
-                                                     settings['timeout_ms'], record['headless'])
+                                                     settings['timeout_ms'], record['headless'], trace=trace)
                             with reference.running(url):
                                 yield reference
                         visual = NativeVisual(ws, output, engine, reference_factory, timeout_ms=settings['timeout_ms'],
@@ -712,16 +819,24 @@ def worker(path):
                                 began = time.monotonic()
                                 response = {'id': message.get('id'), 'protocol': 1, 'version': __version__,
                                             'session_id': sid, 'operation_id': oid, 'observation_id': oid_image,
-                                            'backend': 'agent-browser', 'trace_format': 'chrome-trace-events',
+                                            'backend': 'agent-browser', 'trace_format': record['trace_format'],
                                             'time': datetime.now(timezone.utc).isoformat(),
                                             'processes': [{'pid': item['pid'], 'created': item['created']} for item in engine.identities],
                                             'status': 'ok', 'images': []}
                                 closing = False
                                 try:
                                     from .observation import validate, request_id
-                                    if message.get('op') == 'exec':
+                                    op = message.get('op')
+                                    if op in ('exec', 'batch'):
                                         if not request_id(message) or message.get('page', 'target') not in ('target', 'reference'):
                                             raise KitError('Invalid native execution request')
+                                        if op == 'batch':
+                                            commands = message.get('commands')
+                                            if (not isinstance(commands, list) or not 1 <= len(commands) <= MAX_BATCH_COMMANDS
+                                                    or any(not isinstance(cmd, list) or not cmd
+                                                           or any(not isinstance(token, str) or '\x00' in token for token in cmd)
+                                                           for cmd in commands)):
+                                                raise KitError(f'Batch requires 1..{MAX_BATCH_COMMANDS} native command token arrays')
                                     else:
                                         validate(message)
                                     if message['id'] in seen_requests:
@@ -745,7 +860,6 @@ def worker(path):
                                     elif message.get('op') in ('navigate', 'reload'):
                                         response['data'] = engine.call('navigate', url=message['url'])['data'] if message['op'] == 'navigate' else engine.call('reload')['data']
                                     else:
-                                        command = message.get('command', [])
                                         with ExitStack() as command_stack:
                                             active = engine
                                             reference_token = None
@@ -755,22 +869,18 @@ def worker(path):
                                                 active = command_stack.enter_context(visual.reference_page(keep=True))
                                                 if visual.kept_server:
                                                     reference_token = visual.kept_server.token
-                                            if command and command[0] == 'screenshot':
-                                                response.update(active.exec_screenshot(command, oid_image, reference_token))
+                                            if op == 'batch':
+                                                _execute_batch(active, commands, oid_image, reference_token, response, record)
                                             else:
-                                                response['data'] = active.command(command).get('data')
-                                except PageNotReady as error:
-                                    response.update(status='blocked', error=str(error), **error.details)
+                                                response.update(_execute_command(active, message.get('command', []), oid_image, reference_token))
                                 except Exception as error:
-                                    if (getattr(error, 'details', {}).get('outcome_unknown')
-                                            or getattr(error, 'details', {}).get('cleanup_unconfirmed') or 'outcome_unknown' in str(error)):
-                                        Journal().update(oid, requires_resolution=True)
-                                        record['cleanup_unconfirmed'] = True
-                                    response.update(status='blocked', error=str(error) if isinstance(error, KitError) else 'Native request failed', images=[])
+                                    response.update(_request_error(error, oid, record))
                                 response['elapsed_ms'] = round((time.monotonic() - began) * 1000, 2)
                                 encoded = json.dumps(response, ensure_ascii=False, allow_nan=False).encode()
                                 if len(encoded) > MAX_BYTES:
-                                    response = {'id': message.get('id'), 'status': 'blocked', 'images': [], 'error': 'Response too large; narrow the request'}
+                                    response = {'id': message.get('id'), 'status': 'blocked', 'images': [],
+                                                'trace_format': record['trace_format'], 'elapsed_ms': response['elapsed_ms'],
+                                                'error': 'Response too large; narrow the request'}
                                     encoded = json.dumps(response).encode()
                                 save(output / 'latest.json', receipt(response, message.get('op')))
                                 try:

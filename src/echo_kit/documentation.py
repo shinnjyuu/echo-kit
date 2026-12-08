@@ -2,8 +2,10 @@
 import hashlib
 import json
 import re
+from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
+from types import MappingProxyType
 from packaging.version import Version, InvalidVersion
 
 from . import __version__
@@ -13,6 +15,7 @@ PACKAGE = 'shinnjyuu-echo-kit'
 MANIFEST = '.echo-kit-skills.json'
 
 
+@lru_cache(maxsize=1)
 def resources():
     result = {}
 
@@ -25,7 +28,7 @@ def resources():
                 result[relative] = child.read_bytes()
 
     visit(files('echo_kit').joinpath('skills'))
-    return result
+    return MappingProxyType(result)
 
 
 def digest(data):
@@ -33,10 +36,13 @@ def digest(data):
     return hashlib.sha256(data.replace(b'\r\n', b'\n')).hexdigest()
 
 
+@lru_cache(maxsize=1)
 def manifest():
     hashes = {name: digest(data) for name, data in sorted(resources().items())}
-    return {'schema_version': 1, 'package': PACKAGE, 'version': __version__, 'files': hashes,
-            'digest': digest(json.dumps(hashes, sort_keys=True).encode())}
+    return MappingProxyType({
+        'schema_version': 1, 'package': PACKAGE, 'version': __version__,
+        'files': MappingProxyType(hashes), 'digest': digest(json.dumps(hashes, sort_keys=True).encode()),
+    })
 
 
 def tool_info():
@@ -110,9 +116,15 @@ def guide(name, topic=None, full=False):
 
 
 def render_guide(result):
+    header = f"Echo Kit {result['version']} · {result['mode']}"
+    if result['mode'] == 'compact':
+        body = '\n\n'.join(render_document(result[key]).rstrip() for key in ('skill', 'protocol'))
+        directory = '\n'.join(f"- `{t['id']}` — {t['description']}" for t in result['topics'])
+        return f'{header} · Release notes: `echo-kit updates notes`\n\n{body}\n\n## Topics\n\n{directory}'
+
     directory = '\n'.join(f"- {t['id']}: {t['description']} — `{' '.join(t['command'])}`"
                           for t in result['topics'])
-    return (f"Echo Kit {result['version']} · {result['mode']}\n\n" + render_document(result['skill'])
+    return (f'{header}\n\n' + render_document(result['skill'])
             + '\n' + render_document(result['protocol']) + '\n## Topics\n\n' + directory
             + '\n\n' + render_notes(result['updates']))
 
@@ -135,7 +147,8 @@ def export(destination):
         target = dest / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
-    save(dest / MANIFEST, manifest())
+    current = manifest()
+    save(dest / MANIFEST, dict(current, files=dict(current['files'])))
     return {'status': 'passed', **tool_info(), 'destination': str(dest), 'manifest': str(dest / MANIFEST)}
 
 

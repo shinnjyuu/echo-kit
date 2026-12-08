@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -10,11 +11,22 @@ import time
 import uuid
 from pathlib import Path
 
-from filelock import FileLock
-
 
 class KitError(Exception):
     pass
+
+
+def _retry_windows_sharing(action, *, attempts=15, max_delay=.05, allow_crt_eacces=False):
+    for attempt in range(attempts):
+        try:
+            return action()
+        except OSError as error:
+            winerror = getattr(error, 'winerror', None)
+            sharing = winerror in (5, 32) or (allow_crt_eacces and os.name == 'nt'
+                                             and winerror is None and error.errno == errno.EACCES)
+            if not sharing or attempt == attempts - 1:
+                raise
+            time.sleep(min(.01 * (attempt + 1), max_delay))
 
 
 def save(path, value):
@@ -24,19 +36,25 @@ def save(path, value):
     tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
     # Windows readers/antivirus can briefly deny replacing an open metadata file.
     # Retry only this idempotent swap, never the business operation that wrote it.
-    for attempt in range(6):
+    try:
+        _retry_windows_sharing(lambda: os.replace(tmp, path))
+    except OSError:
         try:
-            os.replace(tmp, path)
-            return
-        except OSError as error:
-            if getattr(error, 'winerror', None) not in (5, 32) or attempt == 5:
-                raise
-            time.sleep(.01)
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def read(path, default=None):
     path = Path(path)
-    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else default
+    try:
+        # Python's Windows CRT open maps sharing violations to EACCES without winerror.
+        data = _retry_windows_sharing(lambda: path.read_text(encoding='utf-8'), attempts=8,
+                                      max_delay=.01, allow_crt_eacces=True)
+    except FileNotFoundError:
+        return default
+    return json.loads(data)
 
 
 def merge(left, right):
@@ -92,6 +110,8 @@ class Workspace:
         return path
 
     def lock(self):
+        from filelock import FileLock
+
         self.state.mkdir(parents=True, exist_ok=True)
         return FileLock(str(self.state / 'operations.lock'), timeout=1)
 

@@ -11,7 +11,7 @@ import urllib.request
 import webbrowser
 from contextlib import contextmanager
 from functools import partial
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from importlib.resources import files
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -124,9 +124,22 @@ def prepare_image(cfg, *, ws=None, host=None):
     return tag
 
 
+class PlaywrightUnavailable(KitError):
+    def __init__(self):
+        super().__init__('Playwright compatibility backend requires the optional playwright extra. '
+                         'Install with: uv tool install --upgrade "shinnjyuu-echo-kit[playwright]"')
+
+
+def _sync_playwright():
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as error:
+        raise PlaywrightUnavailable() from error
+    return sync_playwright()
+
+
 def connect_check(endpoint):
-    from playwright.sync_api import sync_playwright
-    with sync_playwright() as p:
+    with _sync_playwright() as p:
         browser = p.chromium.connect(endpoint, timeout=3000)
         browser.close()
 
@@ -278,6 +291,8 @@ def manage(ws, action, *, backend=None, **options):
         return {'status': 'stopped', 'backend': 'agent-browser'}
     selected = selected_backend(ws, backend)
     if selected == 'playwright':
+        if options.get('trace'):
+            raise KitError('--trace requires the native agent-browser backend')
         if options.get('sid') or (action == 'up' and (options.get('services') or options.get('auth')
                 or options.get('auth_state') or options.get('url', 'about:blank') != 'about:blank')):
             raise KitError('Playwright compatibility up/down manages a workspace container, not a native session. '
@@ -374,6 +389,9 @@ def _manage(ws, action):
         if action != 'down':
             try:
                 connect_check(cfg['endpoint'])
+            except PlaywrightUnavailable as error:
+                error.details = {**result, 'status': 'blocked'}
+                raise
             except Exception as cause:
                 error = KitError('External browser connection failed: ' + str(cause))
                 error.details = {**result, 'status': 'blocked'}
@@ -384,7 +402,10 @@ def _manage(ws, action):
     host = state.get('docker_host')
     command = partial(docker, host=host) if docker_host.is_local(host) else docker
     if action == 'up':
-        client_version = version('playwright')
+        try:
+            client_version = version('playwright')
+        except PackageNotFoundError as error:
+            raise PlaywrightUnavailable() from error
         if client_version != PLAYWRIGHT_VERSION:
             error = KitError(f'Playwright client version mismatch: required {PLAYWRIGHT_VERSION}, installed {client_version}')
             error.details = {'required_playwright_version': PLAYWRIGHT_VERSION}
@@ -458,7 +479,7 @@ def _manage(ws, action):
             launches.checkpoint()
             open_viewer_once(cfg, state, file)
             return {**actual_state(state), 'status': 'ready'}
-        except launches.EmergencyInterrupted:
+        except (launches.EmergencyInterrupted, PlaywrightUnavailable):
             raise
         except Exception as error:
             reason = str(error)
@@ -471,11 +492,10 @@ def _manage(ws, action):
 @contextmanager
 def session(endpoint, output, storage_state=None):
     """Project adapter helper. Traces can contain business data; share deliberately."""
-    from pathlib import Path
-    from playwright.sync_api import sync_playwright
+    manager = _sync_playwright()
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    with sync_playwright() as p:
+    with manager as p:
         browser = p.chromium.connect(endpoint)
         context = browser.new_context(storage_state=storage_state)
         context.tracing.start(screenshots=True, snapshots=True, sources=False)

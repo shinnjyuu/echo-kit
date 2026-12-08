@@ -16,6 +16,8 @@ Select only services this page uses; dependencies are included. Reuse existing a
 
 Supported commands are a bounded subset: navigation, snapshots, click/fill, get text/box/styles/url, readiness waits and screenshots. This is not arbitrary upstream CLI passthrough: runtime installation/upgrades, personal auto-connect, foreign session/profile selection and backend changes are not session actions. Existing-session short actions route to the running owner without a network version check per click. A session keeps its actual Kit/agent-browser/Chrome versions; new sessions use ordinary update routing.
 
+Repeat `browser up --url URL` with the same workspace, environment and actor for navigation in the live session. Pass service and auth preparation on the initial start. Use `browser exec --batch --compact` with a JSON array of command token arrays on stdin for sequential actions in one request. The batch stops at its first failed step.
+
 Sensitive input goes through private stdin/IPC and existing authentication channels, never argv, shared configuration or ordinary reports. Do not use raw fill arguments for passwords. Authentication state is opaque: only explicitly supported validated cookie/localStorage formats can be imported, otherwise use the project's established login entrypoint. Personal browser state is never inherited. A successful login does not prove role/tenant authorization.
 
 ## Persistent protocol 1
@@ -60,13 +62,13 @@ An ordinary full viewport image that is a single color remains available with `v
 
 Kit uses the pinned native binary only as a controlled daemon attached to Kit's existing owned Chrome, through a fixed-version contract adapter. It does not let the upstream CLI create/restart arbitrary daemons or browsers. Each action is sent once; a sent request with an unknown result returns outcome_unknown and retains evidence. It must not be replayed to obtain an answer. Window, tab, daemon or Chrome loss requires explicit new startup; no silent personal-browser, Docker or headless fallback.
 
-close/down saves labelled native Chrome/CDP traceEvents JSON and ends only the owned session, then releases confirmed local reservations. It does not stop reusable microservices or certify business cleanup. Native trace is not Playwright trace.zip and cannot be presented as compatible with the old Trace Viewer. Emergency covers worker, native daemon, Chrome and pending starts; stale occupancy is resolved only after process identity checks and with the existing reason note.
+Close/down ends the owned session and releases confirmed local reservations. Native tracing defaults off. Start with `--trace` or `browser.trace = true` to save gzipped Chrome/CDP `trace-*.json.gz` on close. Playwright Trace Viewer uses `trace.zip` from the compatibility backend. Reusable microservices and pending business cleanup retain their own lifecycle. Emergency covers the worker, native daemon, Chrome and pending starts. Verify process identities before resolving stale occupancy with a reason note.
 
 Screenshots, receipts and traces can contain business data. Keep them in ignored, untracked .echo-kit/observations under the existing operation and storage unit. Active/pending evidence is protected; keep marks and explicit disk reclamation continue to apply. A reclaimed or missing picture is not an available successful result.
 
 ## Explicit Playwright compatibility
 
-For a project that deliberately needs its old browser.session helper, Playwright adapter callbacks or trace.zip, choose backend="playwright" in configuration or the startup --backend flag. Old image/port/viewer_port/endpoint fields and an existing container never choose it automatically. Before changing backend inspect actual registrations/occupancy and stop the old owned instance explicitly; do not stop or adopt external endpoints.
+For `browser.session`, Playwright adapter callbacks or `trace.zip`, install the optional `shinnjyuu-echo-kit[playwright]` extra and select `browser.backend = "playwright"` or `--backend playwright`. Old image/port/viewer_port/endpoint fields and an existing container never select it automatically. Before changing backend, inspect actual registrations and occupancy, then stop the old owned instance explicitly. Keep external endpoints under their existing ownership.
 
 The previous prepare(page, options, auth), ready(page, request), diagnose(page, request) and serve_observer adapter workflow is compatibility-only. Read [the compatibility helper](interactive-session.md) only when that backend is selected. Check the Playwright actually imported by that interpreter against required_playwright_version. Docker failure does not select an external endpoint, and native failure does not select compatibility automatically.
 

@@ -331,7 +331,8 @@ class Sweep:
 
     def operations(self, journal):
         unfinished = []
-        for path in journal.root.glob('*.json'):
+        # Finished operations can still identify workspaces with legacy registrations.
+        for path in journal._paths():
             try:
                 record = journal._read(path.stem)
                 self.workspace(record)

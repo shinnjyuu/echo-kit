@@ -1,4 +1,6 @@
 import json
+import sys
+from importlib.metadata import PackageNotFoundError
 
 import pytest
 
@@ -257,3 +259,25 @@ def test_stopped_metadata_and_client_mismatch_before_launch(ws, monkeypatch):
     with pytest.raises(KitError, match='required 1.63.0, installed 0.1.0') as error:
         browser.manage(ws, 'up')
     assert error.value.details['required_playwright_version'] == browser.PLAYWRIGHT_VERSION
+
+
+def test_missing_playwright_distribution_has_install_hint_before_docker(ws, monkeypatch):
+    def missing(name):
+        raise PackageNotFoundError(name)
+
+    monkeypatch.setattr(browser, 'version', missing)
+    monkeypatch.setattr(browser, 'docker', lambda *a: pytest.fail('Missing dependency must block Docker launch'))
+    with pytest.raises(KitError, match='requires the optional playwright extra') as error:
+        browser.manage(ws, 'up')
+    assert str(error.value).endswith('uv tool install --upgrade "shinnjyuu-echo-kit[playwright]"')
+
+
+def test_missing_playwright_import_has_install_hint_for_external_connection(ws, monkeypatch):
+    monkeypatch.setitem(sys.modules, 'playwright.sync_api', None)
+    ws.cfg['browser']['endpoint'] = 'ws://external:3000/'
+    with pytest.raises(KitError, match='^Playwright compatibility backend requires the optional playwright extra') as error:
+        browser.manage(ws, 'status')
+    assert error.value.details['mode'] == 'external'
+    with pytest.raises(KitError, match='requires the optional playwright extra'):
+        with browser.session(ws.cfg['browser']['endpoint'], ws.state):
+            pytest.fail('Missing dependency must block Playwright context')

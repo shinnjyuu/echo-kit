@@ -1,3 +1,4 @@
+import errno
 import json
 import socket
 import subprocess
@@ -5,9 +6,11 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from echo_kit import core
 from echo_kit.core import Workspace, KitError, init_workspace, save
 from echo_kit.runner import run, verdict
 from echo_kit.services import Services
@@ -30,6 +33,109 @@ def script(ws, body, **extra):
 
 def result_script(ws, value, **extra):
     return script(ws, 'import os,json\nfrom pathlib import Path\nPath(os.environ["ECHO_RESULT"]).write_text(' + repr(json.dumps(value)) + ')', **extra)
+
+
+def windows_error(code):
+    error = PermissionError('metadata access denied')
+    error.winerror = code
+    return error
+
+
+def test_core_import_loads_filelock_only_when_needed(tmp_path):
+    subprocess.run([sys.executable, '-c',
+                    'import sys; from echo_kit.core import Workspace, init_workspace; '
+                    'assert "filelock" not in sys.modules; init_workspace(sys.argv[1]); '
+                    'assert "filelock" not in sys.modules; Workspace(sys.argv[1]).lock(); '
+                    'assert "filelock" in sys.modules', str(tmp_path)], check=True, timeout=10)
+
+
+def test_atomic_save_retries_sharing_violations_until_last_attempt(tmp_path, monkeypatch):
+    path = tmp_path / 'record.json'
+    save(path, {'version': 'old'})
+    original_replace = core.os.replace
+    delays = []
+
+    def replace(source, destination):
+        assert core.read(destination) == {'version': 'old'}
+        if len(delays) < 14:
+            raise windows_error(5 if len(delays) % 2 else 32)
+        original_replace(source, destination)
+
+    monkeypatch.setattr(core.os, 'replace', replace)
+    monkeypatch.setattr(core.time, 'sleep', delays.append)
+    save(path, {'version': 'new'})
+    assert delays == [.01, .02, .03, .04] + [.05] * 10
+    assert core.read(path) == {'version': 'new'}
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(('code', 'attempts'), [(32, 15), (3, 1)])
+def test_atomic_save_cleans_temporary_file_on_failure(tmp_path, monkeypatch, code, attempts):
+    path = tmp_path / 'record.json'
+    save(path, {'version': 'old'})
+    error = windows_error(code)
+    replace_calls = []
+
+    def replace(source, destination):
+        replace_calls.append(source)
+        raise error
+
+    monkeypatch.setattr(core.os, 'replace', replace)
+    monkeypatch.setattr(core.time, 'sleep', lambda _: None)
+    with pytest.raises(PermissionError) as failed:
+        save(path, {'version': 'new'})
+    assert failed.value is error
+    assert len(replace_calls) == attempts
+    assert list(tmp_path.iterdir()) == [path]
+    assert core.read(path) == {'version': 'old'}
+
+
+@pytest.mark.parametrize(('code', 'failures', 'attempts'), [(32, 7, 8), (5, 8, 8), (3, 1, 1)])
+def test_read_retries_only_windows_sharing_errors(tmp_path, monkeypatch, code, failures, attempts):
+    path = tmp_path / 'record.json'
+    save(path, {'version': 'current'})
+    original_read = Path.read_text
+    reads, delays = [], []
+
+    def read_text(self, **kwargs):
+        reads.append(self)
+        if len(reads) <= failures:
+            raise windows_error(code)
+        return original_read(self, **kwargs)
+
+    monkeypatch.setattr(Path, 'read_text', read_text)
+    monkeypatch.setattr(core.time, 'sleep', delays.append)
+    if failures < attempts:
+        assert core.read(path) == {'version': 'current'}
+    else:
+        with pytest.raises(PermissionError):
+            core.read(path)
+    assert reads == [path] * attempts
+    assert delays == [.01] * (attempts - 1)
+
+
+@pytest.mark.parametrize('platform', ['nt', 'posix'])
+def test_read_retries_crt_sharing_violation_on_windows(tmp_path, monkeypatch, platform):
+    path = tmp_path / 'record.json'
+    save(path, {'version': 'current'})
+    original_read = Path.read_text
+    delays = []
+
+    def read_text(self, **kwargs):
+        if not delays:
+            raise PermissionError(errno.EACCES, 'metadata access denied')
+        return original_read(self, **kwargs)
+
+    monkeypatch.setattr(core, 'os', SimpleNamespace(name=platform))
+    monkeypatch.setattr(core.time, 'sleep', delays.append)
+    monkeypatch.setattr(Path, 'read_text', read_text)
+    if platform == 'nt':
+        assert core.read(path) == {'version': 'current'}
+        assert delays == [.01]
+    else:
+        with pytest.raises(PermissionError):
+            core.read(path)
+        assert delays == []
 
 
 def test_init_does_not_overwrite(ws):
