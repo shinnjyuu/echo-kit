@@ -259,7 +259,11 @@ def image_diff(expected, actual, output, threshold=0.1, timeout=30):
         region = Image.new('RGBA', (bounds[2] - bounds[0], bounds[3] - bounds[1]))
         # The pinned Playwright distribution already ships Node on every supported platform.
         # Use the same configured runtime, without a global Node/npm dependency or a Python port.
-        from playwright._impl._driver import compute_driver_executable
+        try:
+            from playwright._impl._driver import compute_driver_executable
+        except ImportError as error:
+            from .browser import PlaywrightUnavailable
+            raise PlaywrightUnavailable() from error
         node, _ = compute_driver_executable()
         command = [node, str(files('echo_kit').joinpath('resources/pixelmatch/bridge.cjs'))]
         cropped_a, cropped_b = a.crop(bounds), b.crop(bounds)

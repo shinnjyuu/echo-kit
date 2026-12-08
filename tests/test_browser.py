@@ -47,6 +47,7 @@ def runtime(ws, monkeypatch):
     monkeypatch.delenv('CI', raising=False)
     from echo_kit.core import read
     calls = []
+    monkeypatch.setattr(browser, 'version', lambda name: browser.PLAYWRIGHT_VERSION)
     monkeypatch.setattr(browser, 'assert_ports_free', lambda cfg: None)
     monkeypatch.setattr(browser, 'prepare_image', lambda cfg, **kw: 'echo-kit-browser:test')
     monkeypatch.setattr(browser.docker_host, 'selected_host', lambda: 'test-engine')
@@ -144,6 +145,7 @@ def test_viewer_port_occupied_before_build(ws, monkeypatch):
         sock.bind(('127.0.0.1', 0))
         sock.listen()
         ws.cfg['browser'] = {'backend': 'playwright', 'viewer_port': sock.getsockname()[1]}
+        monkeypatch.setattr(browser, 'version', lambda name: browser.PLAYWRIGHT_VERSION)
         monkeypatch.setattr(browser, 'prepare_image', lambda *a: pytest.fail('must check ports before build'))
         with pytest.raises(KitError, match='port occupied'):
             browser.manage(ws, 'up')
@@ -205,6 +207,7 @@ def test_image_build_failure_before_container_creation(ws, monkeypatch):
         calls.append(args[0])
         raise KitError('build unavailable')
     monkeypatch.setattr(browser, 'docker', fail)
+    monkeypatch.setattr(browser, 'version', lambda name: browser.PLAYWRIGHT_VERSION)
     monkeypatch.setattr(browser, 'assert_ports_free', lambda cfg: None)
     with pytest.raises(KitError, match='image build failed') as caught:
         browser.manage(ws, 'up')

@@ -134,6 +134,7 @@ def test_image_difference_has_no_rescaling_or_overall_verdict(tmp_path):
         for y in range(10, 30):
             changed.putpixel((x, y), (0, 0, 0))
     changed.save(b)
+    pytest.importorskip('playwright')
     drift = image_diff(a, b, tmp_path / 'drift')
     assert drift['different_pixels'] == 400 and drift['parameters']['threshold'] == .1
     assert 'status' not in drift and 'score' not in drift
